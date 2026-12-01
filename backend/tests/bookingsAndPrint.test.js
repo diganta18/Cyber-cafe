@@ -103,7 +103,8 @@ describe('Remote Print Orders', () => {
     expect(res.status).toBe(400);
   });
 
-  test('POST /api/print-orders uploads file and creates order', async () => {
+  test('POST /api/print-orders uploads file, creates order, and allows download', async () => {
+    const sampleContent = Buffer.from('Dummy printout document content');
     const res = await request(app)
       .post('/api/print-orders')
       .field('customer_name', 'Test Student')
@@ -111,13 +112,15 @@ describe('Remote Print Orders', () => {
       .field('color_mode', 'bw')
       .field('copies', '3')
       .field('page_count', '5')
-      .attach('file', Buffer.from('Dummy printout document content'), 'assignment.pdf');
+      .attach('file', sampleContent, 'assignment.pdf');
 
     expect(res.status).toBe(201);
     expect(res.body.success).toBe(true);
     expect(res.body.data.order_no).toMatch(/^PR-\d{4}$/);
     expect(res.body.data.estimated_cost).toBeGreaterThan(0);
+    expect(res.body.data.file_data).toBeUndefined();
 
+    const orderId = res.body.data.id;
     const orderNo = res.body.data.order_no;
 
     // Track order publicly
@@ -127,6 +130,14 @@ describe('Remote Print Orders', () => {
     expect(trackRes.status).toBe(200);
     expect(trackRes.body.data.length).toBe(1);
     expect(trackRes.body.data[0].order_no).toBe(orderNo);
+
+    // Download uploaded file as authenticated staff/admin
+    const dlRes = await request(app)
+      .get(`/api/print-orders/${orderId}/download`)
+      .set('Authorization', `Bearer ${adminToken}`);
+
+    expect(dlRes.status).toBe(200);
+    expect(Buffer.isBuffer(dlRes.body) ? dlRes.body.toString() : dlRes.text).toBe(sampleContent.toString());
   });
 });
 

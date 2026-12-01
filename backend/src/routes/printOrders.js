@@ -2,7 +2,6 @@
 const express = require('express');
 const router = express.Router();
 const path = require('path');
-const fs = require('fs');
 const multer = require('multer');
 const { verifyToken, optionalToken } = require('../middleware/auth');
 const {
@@ -13,20 +12,8 @@ const {
   trackPrintOrder,
 } = require('../controllers/printOrdersController');
 
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => {
-    const uploadDir = path.join(__dirname, '../../uploads/printouts');
-    if (!fs.existsSync(uploadDir)) {
-      fs.mkdirSync(uploadDir, { recursive: true });
-    }
-    cb(null, uploadDir);
-  },
-  filename: (req, file, cb) => {
-    const ext = path.extname(file.originalname);
-    const unique = `${Date.now()}-${Math.round(Math.random() * 1e9)}${ext}`;
-    cb(null, unique);
-  },
-});
+// Use memoryStorage so uploads never attempt mkdir on read-only serverless filesystems (/var/task)
+const storage = multer.memoryStorage();
 
 const upload = multer({
   storage,

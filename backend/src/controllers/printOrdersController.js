@@ -1,8 +1,75 @@
 'use strict';
 const path = require('path');
 const fs = require('fs');
+const os = require('os');
 const pool = require('../config/db');
 const { ok, fail } = require('../utils/response');
+
+let storageSchemaPromise = null;
+
+async function ensurePrintOrderStorageSchema() {
+  if (!storageSchemaPromise) {
+    storageSchemaPromise = (async () => {
+      try {
+        const [cols] = await pool.query('SHOW COLUMNS FROM print_orders');
+        const colNames = new Set(cols.map((c) => c.Field));
+        if (!colNames.has('file_mime')) {
+          await pool.query('ALTER TABLE print_orders ADD COLUMN file_mime VARCHAR(150) NULL AFTER file_name');
+        }
+        if (!colNames.has('file_data')) {
+          await pool.query('ALTER TABLE print_orders ADD COLUMN file_data LONGBLOB NULL AFTER file_size');
+        }
+        return true;
+      } catch (err) {
+        if (err && err.code === 'ER_DUP_FIELDNAME') {
+          return true;
+        }
+        console.warn('[printOrders] Could not ensure file storage columns:', err.message);
+        storageSchemaPromise = null;
+        return false;
+      }
+    })();
+  }
+  return storageSchemaPromise;
+}
+
+function getWritableUploadDir() {
+  const isReadOnlyRuntime = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || __dirname.startsWith('/var/task'));
+  const uploadDir = isReadOnlyRuntime
+    ? path.join(os.tmpdir(), 'cybercafe-printouts')
+    : path.join(__dirname, '../../uploads/printouts');
+  if (!fs.existsSync(uploadDir)) {
+    fs.mkdirSync(uploadDir, { recursive: true });
+  }
+  return uploadDir;
+}
+
+function saveBufferToFallbackDisk(file) {
+  const uploadDir = getWritableUploadDir();
+  const ext = path.extname(file.originalname || '');
+  const unique = `${Date.now()}-${Math.round(Math.random() * 1e9)}${ext}`;
+  const fullPath = path.join(uploadDir, unique);
+  fs.writeFileSync(fullPath, file.buffer);
+  return fullPath;
+}
+
+function estimatePdfPagesFromBuffer(buffer) {
+  if (!buffer || buffer.length === 0) return null;
+  try {
+    const text = buffer.toString('latin1');
+    const pageMatches = text.match(/\/Type\s*\/Page\b(?!s)/g);
+    if (pageMatches && pageMatches.length > 0) {
+      return pageMatches.length;
+    }
+    const countMatches = [...text.matchAll(/\/Count\s+(\d+)/g)].map((m) => parseInt(m[1], 10)).filter((n) => n > 0);
+    if (countMatches.length > 0) {
+      return Math.max(...countMatches);
+    }
+  } catch {
+    // ignore heuristic parse failure
+  }
+  return null;
+}
 
 function toUtcIso(dt) {
   if (!dt) return dt;
@@ -13,6 +80,7 @@ function toUtcIso(dt) {
 }
 
 async function createPrintOrder(req, res, next) {
+  let fallbackSavedPath = null;
   try {
     if (!req.file) {
       return fail(res, 'File is required for print orders', 400);
@@ -25,12 +93,16 @@ async function createPrintOrder(req, res, next) {
       color_mode = 'bw',
       duplex_mode = 'single',
       copies = 1,
-      page_count = 1,
+      page_count,
       notes,
     } = req.body;
 
-    const parsedCopies = Math.max(1, parseInt(copies) || 1);
-    const parsedPages = Math.max(1, parseInt(page_count) || 1);
+    const parsedCopies = Math.max(1, parseInt(copies, 10) || 1);
+    let parsedPages = parseInt(page_count, 10);
+    if (!Number.isFinite(parsedPages) || parsedPages < 1) {
+      const isPdf = path.extname(req.file.originalname || '').toLowerCase() === '.pdf';
+      parsedPages = (isPdf && req.file.buffer ? estimatePdfPagesFromBuffer(req.file.buffer) : null) || 1;
+    }
     const color = color_mode === 'color' ? 'color' : 'bw';
     const duplex = duplex_mode === 'double' ? 'double' : 'single';
 
@@ -38,8 +110,7 @@ async function createPrintOrder(req, res, next) {
     let finalCustomerId = customer_id;
     if (!finalCustomerId) {
       if (!customer_name || !customer_phone) {
-        // Clean up uploaded file
-        fs.unlink(req.file.path, () => {});
+        if (req.file.path) fs.unlink(req.file.path, () => {});
         return fail(res, 'customer_id OR customer_name and customer_phone are required', 400);
       }
 
@@ -82,29 +153,80 @@ async function createPrintOrder(req, res, next) {
       orderNo = `PR-${Date.now().toString().slice(-4)}`;
     }
 
-    const [result] = await pool.query(
-      `INSERT INTO print_orders (
-        order_no, customer_id, file_name, file_path, file_size,
-        color_mode, duplex_mode, copies, page_count, notes,
-        estimated_cost, status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')`,
-      [
-        orderNo,
-        finalCustomerId,
-        req.file.originalname,
-        req.file.path,
-        req.file.size,
-        color,
-        duplex,
-        parsedCopies,
-        parsedPages,
-        notes || null,
-        estimatedCost,
-      ]
-    );
+    const fileBuffer = req.file.buffer || (req.file.path ? fs.readFileSync(req.file.path) : null);
+    const hasDbStorage = fileBuffer ? await ensurePrintOrderStorageSchema() : false;
+
+    let result;
+    if (hasDbStorage && fileBuffer) {
+      try {
+        const [insertRes] = await pool.query(
+          `INSERT INTO print_orders (
+            order_no, customer_id, file_name, file_mime, file_path, file_size, file_data,
+            color_mode, duplex_mode, copies, page_count, notes,
+            estimated_cost, status
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')`,
+          [
+            orderNo,
+            finalCustomerId,
+            req.file.originalname,
+            req.file.mimetype || null,
+            `db://print_orders/${orderNo}`,
+            req.file.size,
+            fileBuffer,
+            color,
+            duplex,
+            parsedCopies,
+            parsedPages,
+            notes || null,
+            estimatedCost,
+          ]
+        );
+        result = insertRes;
+      } catch (dbFileErr) {
+        // Fallback to writable disk (/tmp on serverless, uploads/printouts locally) if packet exceeds DB limit
+        if (
+          dbFileErr.code === 'ER_NET_PACKET_TOO_LARGE' ||
+          dbFileErr.code === 'ER_BAD_FIELD_ERROR' ||
+          dbFileErr.code === 'WARN_DATA_TRUNCATED'
+        ) {
+          fallbackSavedPath = req.file.path || saveBufferToFallbackDisk(req.file);
+        } else {
+          throw dbFileErr;
+        }
+      }
+    } else {
+      fallbackSavedPath = req.file.path || saveBufferToFallbackDisk(req.file);
+    }
+
+    if (!result) {
+      const [insertRes] = await pool.query(
+        `INSERT INTO print_orders (
+          order_no, customer_id, file_name, file_path, file_size,
+          color_mode, duplex_mode, copies, page_count, notes,
+          estimated_cost, status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')`,
+        [
+          orderNo,
+          finalCustomerId,
+          req.file.originalname,
+          fallbackSavedPath,
+          req.file.size,
+          color,
+          duplex,
+          parsedCopies,
+          parsedPages,
+          notes || null,
+          estimatedCost,
+        ]
+      );
+      result = insertRes;
+    }
 
     const [created] = await pool.query(
-      `SELECT po.*, c.name as customer_name, c.phone as customer_phone
+      `SELECT po.id, po.order_no, po.customer_id, po.file_name, po.file_path, po.file_size,
+              po.color_mode, po.duplex_mode, po.copies, po.page_count, po.notes,
+              po.estimated_cost, po.status, po.bill_id, po.created_at,
+              c.name as customer_name, c.phone as customer_phone
        FROM print_orders po
        JOIN customers c ON c.id = po.customer_id
        WHERE po.id = ?`,
@@ -122,7 +244,8 @@ async function createPrintOrder(req, res, next) {
       201
     );
   } catch (err) {
-    if (req.file) fs.unlink(req.file.path, () => {});
+    if (req.file?.path) fs.unlink(req.file.path, () => {});
+    if (fallbackSavedPath && fallbackSavedPath !== req.file?.path) fs.unlink(fallbackSavedPath, () => {});
     next(err);
   }
 }
@@ -171,19 +294,35 @@ async function listPrintOrders(req, res, next) {
 async function downloadPrintOrderFile(req, res, next) {
   try {
     const { id } = req.params;
-    const [rows] = await pool.query('SELECT file_name, file_path FROM print_orders WHERE id = ? OR order_no = ?', [
+    const hasDbStorage = await ensurePrintOrderStorageSchema();
+    const selectCols = hasDbStorage
+      ? 'file_name, file_path, file_data, file_mime'
+      : 'file_name, file_path';
+
+    const [rows] = await pool.query(`SELECT ${selectCols} FROM print_orders WHERE id = ? OR order_no = ?`, [
       id,
       id,
     ]);
 
     if (rows.length === 0) return fail(res, 'Print order not found', 404);
-    const { file_name, file_path } = rows[0];
+    const { file_name, file_path, file_data, file_mime } = rows[0];
 
-    if (!fs.existsSync(file_path)) {
-      return fail(res, 'File no longer exists on server disk', 404);
+    if (file_data && Buffer.isBuffer(file_data) && file_data.length > 0) {
+      const safeName = String(file_name || 'document').replace(/["\r\n]/g, '_');
+      res.setHeader('Content-Type', file_mime || 'application/octet-stream');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${safeName}"; filename*=UTF-8''${encodeURIComponent(file_name || 'document')}`
+      );
+      res.setHeader('Content-Length', file_data.length);
+      return res.send(file_data);
     }
 
-    return res.download(file_path, file_name);
+    if (file_path && fs.existsSync(file_path)) {
+      return res.download(file_path, file_name);
+    }
+
+    return fail(res, 'File no longer exists on server storage', 404);
   } catch (err) {
     next(err);
   }

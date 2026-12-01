@@ -1,11 +1,12 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import api from '../api/axios'
 import { formatCurrency, formatDateTime } from '../utils/format'
+import { detectDocumentPageCount } from '../utils/pageCounter'
 import Button from '../components/Button'
 import Spinner from '../components/Spinner'
 import {
   Monitor, Gamepad2, Printer, Calendar, Clock, CheckCircle2,
-  Upload, FileText, Search, ArrowRight, ShieldCheck, Sparkles, Phone, User
+  Upload, FileText, Search, ArrowRight, ShieldCheck, Sparkles, Phone, User, Minus, Plus
 } from 'lucide-react'
 
 export default function CustomerPortal({ toast }) {
@@ -29,8 +30,11 @@ export default function CustomerPortal({ toast }) {
   const [printFile, setPrintFile] = useState(null)
   const [colorMode, setColorMode] = useState('bw')
   const [duplexMode, setDuplexMode] = useState('single')
-  const [copies, setCopies] = useState(1)
-  const [pageCount, setPageCount] = useState(1)
+  const [copiesInput, setCopiesInput] = useState('1')
+  const [pageCountInput, setPageCountInput] = useState('1')
+  const [detectingPages, setDetectingPages] = useState(false)
+  const [pageDetectInfo, setPageDetectInfo] = useState(null)
+  const pageDetectReqId = useRef(0)
   const [printCustomerName, setPrintCustomerName] = useState('')
   const [printCustomerPhone, setPrintCustomerPhone] = useState('')
   const [printNotes, setPrintNotes] = useState('')
@@ -114,8 +118,73 @@ export default function CustomerPortal({ toast }) {
   }
 
   // Calculate live printout estimate
+  const effectiveCopies = Math.min(100, Math.max(1, parseInt(copiesInput, 10) || 1))
+  const effectivePageCount = Math.min(5000, Math.max(1, parseInt(pageCountInput, 10) || 1))
   const unitRate = colorMode === 'color' ? 10.0 : 3.0
-  const estimatedPrintCost = Math.round(pageCount * copies * unitRate * 100) / 100
+  const estimatedPrintCost = Math.round(effectivePageCount * effectiveCopies * unitRate * 100) / 100
+
+  const handlePrintFileChange = async (file) => {
+    setPrintFile(file)
+    if (!file) {
+      setPageDetectInfo(null)
+      return
+    }
+    const reqId = ++pageDetectReqId.current
+    setDetectingPages(true)
+    setPageDetectInfo(null)
+    try {
+      const detected = await detectDocumentPageCount(file)
+      if (reqId !== pageDetectReqId.current) return
+      if (detected.pages && detected.pages > 0) {
+        setPageCountInput(String(Math.min(5000, detected.pages)))
+      }
+      setPageDetectInfo(detected)
+    } catch {
+      if (reqId !== pageDetectReqId.current) return
+      setPageDetectInfo({
+        pages: null,
+        status: 'manual',
+        message: 'Could not auto-detect pages — please enter total pages manually',
+      })
+    } finally {
+      if (reqId === pageDetectReqId.current) {
+        setDetectingPages(false)
+      }
+    }
+  }
+
+  const updateNumericInput = (setter, max) => (e) => {
+    const digits = e.target.value.replace(/\D/g, '')
+    if (digits === '') {
+      setter('')
+      return
+    }
+    const num = parseInt(digits, 10)
+    setter(String(Math.min(max, num)))
+  }
+
+  const normalizeNumericInput = (value, setter, max) => () => {
+    const parsed = parseInt(value, 10)
+    const clamped = Math.min(max, Math.max(1, Number.isFinite(parsed) ? parsed : 1))
+    setter(String(clamped))
+  }
+
+  const stepNumericInput = (value, setter, delta, max) => () => {
+    const current = parseInt(value, 10)
+    const base = Number.isFinite(current) && current >= 1 ? current : 1
+    const next = Math.min(max, Math.max(1, base + delta))
+    setter(String(next))
+  }
+
+  const handleNumericKeyDown = (value, setter, max) => (e) => {
+    if (e.key === 'ArrowUp') {
+      e.preventDefault()
+      stepNumericInput(value, setter, 1, max)()
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault()
+      stepNumericInput(value, setter, -1, max)()
+    }
+  }
 
   const handlePrintSubmit = async (e) => {
     e.preventDefault()
@@ -128,6 +197,11 @@ export default function CustomerPortal({ toast }) {
       return
     }
 
+    const finalCopies = Math.min(100, Math.max(1, parseInt(copiesInput, 10) || 1))
+    const finalPages = Math.min(5000, Math.max(1, parseInt(pageCountInput, 10) || 1))
+    setCopiesInput(String(finalCopies))
+    setPageCountInput(String(finalPages))
+
     setSubmittingPrint(true)
     try {
       const formData = new FormData()
@@ -136,8 +210,8 @@ export default function CustomerPortal({ toast }) {
       formData.append('customer_phone', printCustomerPhone.trim())
       formData.append('color_mode', colorMode)
       formData.append('duplex_mode', duplexMode)
-      formData.append('copies', copies)
-      formData.append('page_count', pageCount)
+      formData.append('copies', String(finalCopies))
+      formData.append('page_count', String(finalPages))
       if (printNotes) formData.append('notes', printNotes)
 
       const res = await api.post('/print-orders', formData, {
@@ -147,7 +221,11 @@ export default function CustomerPortal({ toast }) {
       setConfirmedPrint(res.data.data)
       toast?.success('Print job submitted successfully!')
     } catch (err) {
-      toast?.error(err.response?.data?.message || 'Failed to upload print order.')
+      if (err.response?.status === 413) {
+        toast?.error('File is too large for cloud upload (max 4.5 MB on Vercel). Please compress or split the document.')
+      } else {
+        toast?.error(err.response?.data?.message || 'Failed to upload print order.')
+      }
     } finally {
       setSubmittingPrint(false)
     }
@@ -496,7 +574,13 @@ export default function CustomerPortal({ toast }) {
 
                 <Button
                   size="sm"
-                  onClick={() => { setConfirmedPrint(null); setPrintFile(null) }}
+                  onClick={() => {
+                    setConfirmedPrint(null)
+                    setPrintFile(null)
+                    setCopiesInput('1')
+                    setPageCountInput('1')
+                    setPageDetectInfo(null)
+                  }}
                 >
                   Send another document
                 </Button>
@@ -522,14 +606,19 @@ export default function CustomerPortal({ toast }) {
                     ) : (
                       <div className="text-center">
                         <p className="text-xs font-extrabold text-ink">Click or tap to select document</p>
-                        <p className="text-[10px] text-ink-muted mt-0.5">PDF, DOCX, DOC, JPG, PNG up to 25 MB</p>
+                        <p className="text-[10px] text-ink-muted mt-0.5">PDF, DOCX, DOC, PPTX, XLSX, TXT, JPG, PNG</p>
                       </div>
                     )}
                     <input
                       type="file"
+                      accept=".pdf,.doc,.docx,.png,.jpg,.jpeg,.txt,.xlsx,.xls,.ppt,.pptx"
                       className="hidden"
                       onChange={(e) => {
-                        if (e.target.files?.[0]) setPrintFile(e.target.files[0])
+                        const file = e.target.files?.[0]
+                        if (file) {
+                          handlePrintFileChange(file)
+                          e.target.value = ''
+                        }
                       }}
                     />
                   </label>
@@ -603,26 +692,83 @@ export default function CustomerPortal({ toast }) {
 
                     {/* Copies & Pages */}
                     <div>
-                      <label className="label">Number of Copies</label>
-                      <input
-                        type="number"
-                        min="1"
-                        max="100"
-                        className="input font-mono font-bold"
-                        value={copies}
-                        onChange={(e) => setCopies(Math.max(1, parseInt(e.target.value) || 1))}
-                      />
+                      <label htmlFor="print-copies-input" className="label">Number of Copies</label>
+                      <div className="flex items-stretch border-2 border-[#2A2407] rounded-xl bg-white shadow-[2px_2px_0px_#2A2407] overflow-hidden">
+                        <button
+                          type="button"
+                          aria-label="Decrease copies"
+                          onClick={stepNumericInput(copiesInput, setCopiesInput, -1, 100)}
+                          className="px-3 bg-[#FAF7EB] hover:bg-[#ECE4A9] border-r-2 border-[#2A2407] text-ink font-bold flex items-center justify-center transition-colors cursor-pointer"
+                        >
+                          <Minus className="h-3.5 w-3.5" />
+                        </button>
+                        <input
+                          id="print-copies-input"
+                          type="text"
+                          inputMode="numeric"
+                          pattern="[0-9]*"
+                          aria-label="Number of Copies"
+                          className="w-full px-3 py-2 text-sm text-center font-mono font-bold text-ink bg-white focus:outline-none"
+                          value={copiesInput}
+                          onChange={updateNumericInput(setCopiesInput, 100)}
+                          onBlur={normalizeNumericInput(copiesInput, setCopiesInput, 100)}
+                          onKeyDown={handleNumericKeyDown(copiesInput, setCopiesInput, 100)}
+                        />
+                        <button
+                          type="button"
+                          aria-label="Increase copies"
+                          onClick={stepNumericInput(copiesInput, setCopiesInput, 1, 100)}
+                          className="px-3 bg-[#FAF7EB] hover:bg-[#ECE4A9] border-l-2 border-[#2A2407] text-ink font-bold flex items-center justify-center transition-colors cursor-pointer"
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
                     </div>
                     <div>
-                      <label className="label">Total Pages in Document</label>
-                      <input
-                        type="number"
-                        min="1"
-                        max="500"
-                        className="input font-mono font-bold"
-                        value={pageCount}
-                        onChange={(e) => setPageCount(Math.max(1, parseInt(e.target.value) || 1))}
-                      />
+                      <label htmlFor="print-pages-input" className="label">Total Pages in Document</label>
+                      <div className="flex items-stretch border-2 border-[#2A2407] rounded-xl bg-white shadow-[2px_2px_0px_#2A2407] overflow-hidden">
+                        <button
+                          type="button"
+                          aria-label="Decrease total pages"
+                          onClick={stepNumericInput(pageCountInput, setPageCountInput, -1, 5000)}
+                          className="px-3 bg-[#FAF7EB] hover:bg-[#ECE4A9] border-r-2 border-[#2A2407] text-ink font-bold flex items-center justify-center transition-colors cursor-pointer"
+                        >
+                          <Minus className="h-3.5 w-3.5" />
+                        </button>
+                        <input
+                          id="print-pages-input"
+                          type="text"
+                          inputMode="numeric"
+                          pattern="[0-9]*"
+                          aria-label="Total Pages in Document"
+                          className="w-full px-3 py-2 text-sm text-center font-mono font-bold text-ink bg-white focus:outline-none"
+                          value={pageCountInput}
+                          onChange={updateNumericInput(setPageCountInput, 5000)}
+                          onBlur={normalizeNumericInput(pageCountInput, setPageCountInput, 5000)}
+                          onKeyDown={handleNumericKeyDown(pageCountInput, setPageCountInput, 5000)}
+                        />
+                        <button
+                          type="button"
+                          aria-label="Increase total pages"
+                          onClick={stepNumericInput(pageCountInput, setPageCountInput, 1, 5000)}
+                          className="px-3 bg-[#FAF7EB] hover:bg-[#ECE4A9] border-l-2 border-[#2A2407] text-ink font-bold flex items-center justify-center transition-colors cursor-pointer"
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                      {detectingPages ? (
+                        <p className="text-[11px] font-semibold text-[#EC7E00] mt-1">
+                          Counting pages automatically…
+                        </p>
+                      ) : pageDetectInfo?.message ? (
+                        <p
+                          className={`text-[11px] font-semibold mt-1 ${
+                            pageDetectInfo.status === 'manual' ? 'text-amber-700' : 'text-emerald-700'
+                          }`}
+                        >
+                          {pageDetectInfo.message}
+                        </p>
+                      ) : null}
                     </div>
                   </div>
 
@@ -631,7 +777,7 @@ export default function CustomerPortal({ toast }) {
                     <div>
                       <span className="text-[10px] font-extrabold uppercase tracking-wider text-ink-muted">Estimated Takeaway Total</span>
                       <p className="text-xs font-medium text-ink">
-                        {pageCount} page(s) × {copies} copy/copies @ {formatCurrency(unitRate)}/pg
+                        {effectivePageCount} page(s) × {effectiveCopies} copy/copies @ {formatCurrency(unitRate)}/pg
                       </p>
                     </div>
                     <span className="text-2xl font-extrabold text-[#EC7E00] font-mono">

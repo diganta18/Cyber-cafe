@@ -84,8 +84,10 @@ async function migrate() {
         order_no VARCHAR(25) NOT NULL UNIQUE,
         customer_id INT NOT NULL,
         file_name VARCHAR(255) NOT NULL,
+        file_mime VARCHAR(150) NULL,
         file_path VARCHAR(500) NOT NULL,
         file_size INT NOT NULL,
+        file_data LONGBLOB NULL,
         color_mode ENUM('bw', 'color') NOT NULL DEFAULT 'bw',
         duplex_mode ENUM('single', 'double') NOT NULL DEFAULT 'single',
         copies INT NOT NULL DEFAULT 1,
@@ -100,6 +102,15 @@ async function migrate() {
         INDEX idx_print_status (status)
       ) ENGINE=InnoDB;
     `);
+
+    const [printCols] = await conn.query('SHOW COLUMNS FROM print_orders');
+    const printColNames = printCols.map((c) => c.Field);
+    if (!printColNames.includes('file_mime')) {
+      await conn.query('ALTER TABLE print_orders ADD COLUMN file_mime VARCHAR(150) NULL AFTER file_name');
+    }
+    if (!printColNames.includes('file_data')) {
+      await conn.query('ALTER TABLE print_orders ADD COLUMN file_data LONGBLOB NULL AFTER file_size');
+    }
 
     // 7. Check if a walk-in guest customer exists, if not create one
     const [walkIn] = await conn.query("SELECT id FROM customers WHERE phone = '9999999999' OR name = 'Walk-in Guest'");

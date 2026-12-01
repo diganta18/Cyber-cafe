@@ -195,8 +195,20 @@ export default function BookingsAndQueue({ toast }) {
     }
   }
 
-  const handleDownloadFile = (id) => {
-    window.open(`${api.defaults.baseURL || '/api'}/print-orders/${id}/download`, '_blank')
+  const handleDownloadFile = async (order) => {
+    try {
+      const res = await api.get(`/print-orders/${order.id}/download`, { responseType: 'blob' })
+      const url = URL.createObjectURL(res.data)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = order.file_name || `print-order-${order.order_no}`
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      URL.revokeObjectURL(url)
+    } catch (err) {
+      toast?.error(apiError(err))
+    }
   }
 
   const getStatusBadge = (status) => {
@@ -572,7 +584,7 @@ export default function BookingsAndQueue({ toast }) {
                         </div>
                         <button
                           type="button"
-                          onClick={() => handleDownloadFile(p.id)}
+                          onClick={() => handleDownloadFile(p)}
                           className="px-2 py-1 text-[11px] font-bold rounded border border-[#2A2407] bg-white hover:bg-[#ECE4A9] flex items-center gap-1 flex-shrink-0"
                           title="Download document to print"
                         >
